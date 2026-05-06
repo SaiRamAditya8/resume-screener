@@ -14,8 +14,8 @@ from uuid import UUID
 
 from fastapi import FastAPI, File, Query, UploadFile
 
-from app.db import get_shortlist, save_scoring_result
-from app.extractor import build_extraction_chain, strip_pii_from_resume
+from app.db import cache_rubric, get_cached_rubric, get_shortlist, save_scoring_result
+from app.extractor import build_extraction_chain
 from app.jd_decomposer import build_jd_decomposer_chain
 from app.parser import parse_resume
 from app.pii_stripper import strip_all_pii
@@ -61,20 +61,25 @@ async def submit_application(
     logger.info("PII stripped: %s", pii_report)
 
     # Step 3 — Extract: run the LCEL extraction chain against the PII-stripped
-    # text to produce a structured ResumeData Pydantic model (skills, work
-    # history, education, certifications, languages).
+    # text to produce a PIIStrippedResume Pydantic model (skills, work history,
+    # education, certifications, languages). The chain receives stripped_text so
+    # the extracted raw_text field is already clean — no second strip needed.
     extraction_chain = build_extraction_chain(model=None)  # TODO: inject real model
-    resume_data = extraction_chain.invoke({"resume_text": stripped_text})
+    pii_safe_resume = extraction_chain.invoke({"resume_text": stripped_text})
 
-    # Step 4 — Convert to PIIStrippedResume: wrap the extracted data in the
-    # PIIStrippedResume type so the scorer cannot accidentally see PII fields.
-    pii_safe_resume = strip_pii_from_resume(resume_data, stripped_text)
-
-    # Step 5 — Decompose JD: fetch and parse the job description rubric for
-    # this requisition.  In a full implementation this would first check the
-    # db cache (cache_rubric / get_cached_rubric) to avoid redundant LLM calls.
-    jd_chain = build_jd_decomposer_chain(model=None)  # TODO: inject real model
-    rubric = jd_chain.invoke({"jd_text": ""})  # TODO: load jd_text from db by req_id
+    # Step 4 — Rubric: check whether a JDRubric for this requisition is already
+    # cached in the database. If it is, reuse it to avoid a redundant LLM call.
+    # Every candidate screened against the same req_id shares one rubric.
+    rubric = await get_cached_rubric(req_id)
+    if rubric is None:
+        # No cached rubric — decompose the JD text via the LCEL chain and
+        # persist the result so subsequent candidates skip this step.
+        jd_chain = build_jd_decomposer_chain(model=None)  # TODO: inject real model
+        rubric = jd_chain.invoke({"jd_text": ""})  # TODO: load jd_text from db by req_id
+        await cache_rubric(rubric)
+        logger.info("JD rubric decomposed and cached for req_id=%s", req_id)
+    else:
+        logger.info("JD rubric cache hit for req_id=%s", req_id)
 
     # Step 6 — Score: run the LCEL scoring chain which evaluates every criterion
     # in the rubric against the resume and returns per-criterion scores plus an
@@ -104,7 +109,7 @@ async def submit_application(
 # ---------------------------------------------------------------------------
 
 
-@app.get("/shortlist/{req_id}", response_model=list[ScoringResult])
+@app.get("/shortlist/{req_id}", response_model=list[dict])
 async def get_shortlist_for_requisition(req_id: UUID) -> list[ScoringResult]:
     """
     Return all scoring results for a requisition, sorted by aggregate_score
@@ -118,12 +123,15 @@ async def get_shortlist_for_requisition(req_id: UUID) -> list[ScoringResult]:
     """
 
     # Fetch every ScoringResult persisted for this requisition from PostgreSQL.
-    # The db layer returns rows already sorted by aggregate_score DESC.
     results: list[ScoringResult] = await get_shortlist(req_id)
 
-    # Return the sorted list directly.  If additional re-ranking or diversity
-    # constraints are needed, call ranker.rank_candidates() here before returning.
-    return results
+    # Pass through the ranker to apply tie-breaking, score normalisation, and
+    # diversity constraints — things the db ORDER BY cannot express.
+    scored_pairs = [(str(r.candidate_id), r) for r in results]
+    ranked = rank_candidates(scored_pairs)
+
+    # Serialise to dicts for the API response via format_ranking_report.
+    return format_ranking_report(ranked)
 
 
 # ---------------------------------------------------------------------------

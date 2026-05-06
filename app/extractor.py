@@ -134,9 +134,10 @@ def build_extraction_chain(model: ChatOpenAI) -> Runnable:
         a validated ResumeData instance.
     """
 
-    # 1. Create a parser that converts the model's text output into a ResumeData
-    #    Pydantic model, raising ValidationError on malformed JSON.
-    parser = PydanticOutputParser(pydantic_object=ResumeData)
+    # 1. Create a parser that converts the model's text output into a
+    #    PIIStrippedResume Pydantic model (the chain always receives pre-stripped
+    #    text, so there is no need for an intermediate ResumeData step).
+    parser = PydanticOutputParser(pydantic_object=PIIStrippedResume)
 
     # 2. Build a ChatPromptTemplate with two messages:
     #    - A system message that tells the model its role and output contract.
